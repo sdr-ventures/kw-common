@@ -74,3 +74,6 @@ recursive-include .githooks *
 # running a guard that holds the list and is committed to no repository at all — and the
 # `recursive-include .githooks *` above is what makes the hook travel with the source, so an
 # sdist consumer gets the check rather than a reference to one.
+
+# The code-scan workflow's lock, config and gate: tests/test_code_scan.py reads them.
+recursive-include .github/code-scan *

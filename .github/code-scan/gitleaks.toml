@@ -1,0 +1,7 @@
+# The fleet's secret-scan config: gitleaks' own default rules, nothing added, nothing removed.
+# A caller cannot swap this file; a single finding is accepted only through the caller's
+# `.gitleaksignore` (a fingerprint with a reason line above it), never by turning a rule off.
+title = "fleet secret scan"
+
+[extend]
+useDefault = true
