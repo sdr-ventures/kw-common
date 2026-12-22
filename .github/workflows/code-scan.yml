@@ -1,0 +1,181 @@
+name: code-scan
+
+# ⭐ THE FLEET'S CODE SCAN, ONCE: static analysis (Semgrep) and secret scanning (gitleaks), both run
+# on the runner. No source, finding or token leaves it: Semgrep runs with metrics off and no login,
+# its rules are a pinned git checkout, and gitleaks is a pinned binary checked against a recorded
+# SHA-256. A consuming repository calls this instead of carrying its own copy:
+#
+#   jobs:
+#     code-scan:
+#       uses: sdr-ventures/kw-common/.github/workflows/code-scan.yml@<release tag or full commit SHA>
+#       with:
+#         # runner: '["self-hosted","unraid","build"]'   # PRIVATE callers only, never a public repo
+#
+# Publishes two checks: `code-scan / Static analysis (Semgrep)` and `code-scan / Secret scan
+# (gitleaks)`. Both fail the run on a HIGH finding (Semgrep severity ERROR; every gitleaks finding).
+#
+# ACCEPTING A FINDING (the only way, and always with a reason):
+#   * Semgrep: a comment on the flagged line (or the line above it)
+#         # nosemgrep: <rule-id> -- <why this is safe, at least ten characters>
+#     A bare `nosemgrep`, one without the rule id, or one without a reason fails the run.
+#   * gitleaks: the finding's fingerprint in the caller's `.gitleaksignore`, with a `#` comment line
+#     directly above it giving the reason. A fingerprint with no reason line fails the run.
+#   There is no path ignore, no rule switch-off and no caller config: a rule is turned off for the
+#   whole fleet by a reviewed change to THIS file, with its reason.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: >-
+          The jobs' `runs-on`, as a JSON array string. Default: GitHub-hosted `ubuntu-latest`.
+          A private caller may set its own pool. A public repository must never set it: a
+          self-hosted runner executes the code it checks out.
+        required: false
+        default: '["ubuntu-latest"]'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  # ⭐ ALL PINS ARE HERE. Move one only by a reviewed change; the lock file beside this workflow
+  # carries every Semgrep dependency by hash.
+  SEMGREP_RULES_REPO: semgrep/semgrep-rules
+  SEMGREP_RULES_SHA: bcee624f7732fd29d7fea9a3256a4aa9d3a9bbe3  # develop, 2026-12
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  # linux_x64 tarball
+
+jobs:
+  semgrep:
+    name: Static analysis (Semgrep)
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    # A caller cannot set this on a `uses:` job; an analysis that runs past this is hung.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # The scan's own files (lock, config) live in the repository that holds THIS workflow, not
+      # the caller's. Public, so no token is needed or passed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: code-scan-src
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ env.SEMGREP_RULES_REPO }}
+          ref: ${{ env.SEMGREP_RULES_SHA }}
+          path: code-scan-rules
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Install the pinned Semgrep
+        run: |
+          set -eu
+          # Its own venv, rebuilt each run (a self-hosted runner keeps $RUNNER_TEMP), from hashes.
+          rm -rf "$RUNNER_TEMP/semgrep-venv"
+          python -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/python" -m pip install --quiet --require-hashes \
+            --no-deps -r code-scan-src/.github/code-scan/semgrep-requirements.txt
+          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
+      - name: Every acceptance names its rule and its reason
+        run: |
+          set -eu
+          # A `nosemgrep` that is not `nosemgrep: <rule-id> -- <reason>` would silence a finding
+          # with no record of why: refuse it. The scan's own checkout dirs are not the caller's.
+          bad="$(git grep -nE 'nosemgrep' -- . ':!code-scan-src' ':!code-scan-rules' \
+                 | grep -vE 'nosemgrep: [A-Za-z0-9_.-]+ -- .{10,}' || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::a nosemgrep needs 'nosemgrep: <rule-id> -- <reason of 10+ characters>':"
+            echo "$bad" | cut -d: -f1,2
+            exit 1
+          fi
+      - name: Scan
+        env:
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -eu
+          R=code-scan-rules
+          # The job's 4 GB cap: two workers and a memory ceiling, so a large file is skipped and
+          # named rather than the job killed. Rule sets: Python, Dockerfiles, Actions, Compose.
+          # Only ERROR severity fails; WARNING and INFO are not read as a gate.
+          semgrep scan --metrics=off --disable-version-check --no-force-color \
+            --config "$R/python" --config "$R/dockerfile" \
+            --config "$R/yaml/github-actions" --config "$R/yaml/docker-compose" \
+            --exclude code-scan-src --exclude code-scan-rules \
+            --severity ERROR --error --jobs 2 --max-memory 2500 --timeout 30 \
+            --max-target-bytes 1000000
+
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # The range below needs the commits it names.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: code-scan-src
+          persist-credentials: false
+      - name: Install the pinned gitleaks
+        run: |
+          set -eu
+          d="$RUNNER_TEMP/gitleaks"; rm -rf "$d"; mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/gl.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  $d/gl.tgz" | sha256sum -c -
+          tar -xzf "$d/gl.tgz" -C "$d" gitleaks
+          echo "$d" >> "$GITHUB_PATH"
+      - name: Every acceptance has a reason
+        run: |
+          set -eu
+          f=.gitleaksignore
+          [ -f "$f" ] || exit 0
+          # Each fingerprint line must have a `#` reason line directly above it.
+          awk 'BEGIN{ok=0;bad=0}
+               /^[[:space:]]*$/ {ok=0; next}
+               /^#/ { if (length($0)>12) ok=1; else ok=0; next }
+               { if(!ok){print "line " NR ": fingerprint has no reason comment above it"; bad=1} ok=0 }
+               END{exit bad}' "$f" || { echo "::error::.gitleaksignore needs a reason line above each fingerprint"; exit 1; }
+      - name: Scan what this event publishes
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          z40=0000000000000000000000000000000000000000
+          case "$EVENT" in
+            pull_request*) range="${PR_BASE}..${PR_HEAD}" ;;
+            push) if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "$z40" ]; then range="$HEAD_SHA"
+                  else range="${PUSH_BEFORE}..${HEAD_SHA}"; fi ;;
+            # Anything else (a schedule, a manual run): all history reachable from the head.
+            *) range="$HEAD_SHA" ;;
+          esac
+          echo "range: $range"
+          ign=()
+          [ -f .gitleaksignore ] && ign=(--gitleaks-ignore-path .gitleaksignore)
+          # --redact: a value never reaches the log or the report. The report is not uploaded.
+          if ! gitleaks git --no-banner --redact=100 --exit-code 1 \
+               --config code-scan-src/.github/code-scan/gitleaks.toml "${ign[@]}" \
+               --log-opts="$range" --report-format json --report-path "$RUNNER_TEMP/gl.json" .; then
+            echo "::error::gitleaks found a secret. Rule, file, commit and fingerprint (never the value):"
+            python3 - "$RUNNER_TEMP/gl.json" <<'PY'
+          import json, sys
+          for f in json.load(open(sys.argv[1])):
+              print(f"  {f['RuleID']}  {f['File']}:{f['StartLine']}  {f['Commit'][:10]}  {f['Fingerprint']}")
+          PY
+            exit 1
+          fi
