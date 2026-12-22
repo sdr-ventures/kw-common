@@ -42,3 +42,13 @@ def test_semgrep_installs_from_a_hashed_lock_and_nothing_logs_a_secret() -> None
     assert "semgrep==" in lock and "--hash=sha256:" in lock
     assert "--require-hashes" in WF
     assert "--redact=100" in WF
+
+
+def test_every_language_the_fleet_writes_is_scanned() -> None:
+    for rules in ("python/*/security", "javascript/*/security", "typescript/*/security"):
+        assert f'"$R"/{rules}' in WF
+
+
+def test_no_acceptance_goes_without_a_reason() -> None:
+    assert r"\bnosem(grep)?\b" in WF  # Semgrep honours the short word as well
+    assert ".semgrepignore hides files" in WF
