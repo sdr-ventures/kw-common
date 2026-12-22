@@ -11,6 +11,14 @@ exactly the moment the release notes are read most widely.
 
 ## [Unreleased]
 
+### Added
+
+* **A reusable code scan, `.github/workflows/code-scan.yml`**: static analysis (Semgrep, security rule
+  sets) and secret scanning (gitleaks), both on the runner with no vendor service. Tools, rules and
+  Semgrep's dependencies are pinned; a finding is accepted only with a reason beside it
+  (`# nosemgrep: <rule> -- <reason>`, or a reasoned `.gitleaksignore` line). It fails on a HIGH
+  finding. No library API changed.
+
 ## [1.19.0] - 2026-11-08
 
 ### Added

@@ -44,10 +44,15 @@ jobs:
   #   * "Lint, type-check and test (py3.10)" and "Lint, type-check and test (py3.12)"
   #     (a matrix job's context carries its parameters, so BOTH are separate contexts)
   #   * "The built wheel installs and imports"
+  #   * "code-scan / Static analysis (Semgrep)" and "code-scan / Secret scan (gitleaks)"
   #
   # `main` carries no branch protection today. That is recorded rather than assumed: this list is
   # what to protect WITH, and `test_the_required_status_check_names_are_recorded_in_the_workflow`
   # is what stops a rename silently invalidating it later.
+  # The fleet's code scan, run on this repository by the same reusable workflow consumers call.
+  code-scan:
+    uses: ./.github/workflows/code-scan.yml
+
   no-internal-info:
     name: No internal info (leak guard)
     runs-on: ubuntu-latest

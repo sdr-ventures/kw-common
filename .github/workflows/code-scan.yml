@@ -12,7 +12,7 @@ name: code-scan
 #         # runner: '["self-hosted","unraid","build"]'   # PRIVATE callers only, never a public repo
 #
 # Publishes two checks: `code-scan / Static analysis (Semgrep)` and `code-scan / Secret scan
-# (gitleaks)`. Both fail the run on a HIGH finding (Semgrep severity ERROR; every gitleaks finding).
+# (gitleaks)`. Both fail the run on a HIGH finding (a Semgrep security rule with impact HIGH and confidence MEDIUM or HIGH, see gate.py; every gitleaks finding).
 #
 # ACCEPTING A FINDING (the only way, and always with a reason):
 #   * Semgrep: a comment on the flagged line (or the line above it)
@@ -101,15 +101,20 @@ jobs:
         run: |
           set -eu
           R=code-scan-rules
+          # Security rule sets only (Python, Dockerfiles, Actions, Compose): the full sets add
+          # style and correctness rules that are not a security gate and cost minutes on big repos.
+          cfg=()
+          for d in "$R"/python/*/security "$R"/dockerfile/security \
+                   "$R"/yaml/github-actions/security "$R"/yaml/docker-compose/security; do
+            [ -d "$d" ] && cfg+=(--config "$d")
+          done
           # The job's 4 GB cap: two workers and a memory ceiling, so a large file is skipped and
-          # named rather than the job killed. Rule sets: Python, Dockerfiles, Actions, Compose.
-          # Only ERROR severity fails; WARNING and INFO are not read as a gate.
-          semgrep scan --metrics=off --disable-version-check --no-force-color \
-            --config "$R/python" --config "$R/dockerfile" \
-            --config "$R/yaml/github-actions" --config "$R/yaml/docker-compose" \
+          # reported rather than the job killed. The gate, not Semgrep's exit code, decides.
+          semgrep scan --metrics=off --disable-version-check --no-force-color "${cfg[@]}" \
             --exclude code-scan-src --exclude code-scan-rules \
-            --severity ERROR --error --jobs 2 --max-memory 2500 --timeout 30 \
-            --max-target-bytes 1000000
+            --jobs 2 --max-memory 2500 --timeout 30 --max-target-bytes 1000000 \
+            --json -o "$RUNNER_TEMP/semgrep.json" .
+          python code-scan-src/.github/code-scan/gate.py "$RUNNER_TEMP/semgrep.json"
 
   secrets:
     name: Secret scan (gitleaks)

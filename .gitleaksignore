@@ -1,0 +1,2 @@
+# A fixture canary the alerting tests plant on purpose to prove it never leaks (synthetic value).
+a723f45a40bfa1866b433ede06a43d7fa47cfccc:tests/test_alerting.py:generic-api-key:999
