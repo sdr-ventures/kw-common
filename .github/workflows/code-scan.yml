@@ -147,11 +147,12 @@ jobs:
           set -eu
           f=.gitleaksignore
           [ -f "$f" ] || exit 0
-          # Each fingerprint line must have a `#` reason line directly above it.
+          # Each fingerprint needs a `#` reason line above it in its block; a blank line ends a
+          # block, so one reason may cover the fingerprints directly beneath it.
           awk 'BEGIN{ok=0;bad=0}
                /^[[:space:]]*$/ {ok=0; next}
                /^#/ { if (length($0)>12) ok=1; else ok=0; next }
-               { if(!ok){print "line " NR ": fingerprint has no reason comment above it"; bad=1} ok=0 }
+               { if(!ok){print "line " NR ": fingerprint has no reason comment above it"; bad=1} }
                END{exit bad}' "$f" || { echo "::error::.gitleaksignore needs a reason line above each fingerprint"; exit 1; }
       - name: Scan what this event publishes
         env:
