@@ -86,7 +86,8 @@ jobs:
           set -eu
           # A `nosemgrep` that is not `nosemgrep: <rule-id> -- <reason>` would silence a finding
           # with no record of why: refuse it. The scan's own checkout dirs are not the caller's.
-          bad="$(git grep -nE 'nosemgrep' -- . ':!code-scan-src' ':!code-scan-rules' \
+          bad="$(git grep -nE 'nosemgrep' -- . ':!code-scan-src' ':!code-scan-rules' ':!*.md' \
+                 ':!.github/workflows/code-scan.yml' \
                  | grep -vE 'nosemgrep: [A-Za-z0-9_.-]+ -- .{10,}' || true)"
           if [ -n "$bad" ]; then
             echo "::error::a nosemgrep needs 'nosemgrep: <rule-id> -- <reason of 10+ characters>':"
