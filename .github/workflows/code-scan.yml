@@ -17,7 +17,7 @@ name: code-scan
 # ACCEPTING A FINDING (the only way, and always with a reason):
 #   * Semgrep: a comment on the flagged line (or the line above it)
 #         # nosemgrep: <rule-id> -- <why this is safe, at least ten characters>
-#     A bare `nosemgrep`, one without the rule id, or one without a reason fails the run.
+#     A bare `nosemgrep` or `nosem`, one without the rule id, or one without a reason fails the run.
 #   * gitleaks: the finding's fingerprint in the caller's `.gitleaksignore`, with a `#` comment line
 #     directly above it giving the reason. A fingerprint with no reason line fails the run.
 #   There is no path ignore, no rule switch-off and no caller config: a rule is turned off for the
@@ -85,13 +85,19 @@ jobs:
         run: |
           set -eu
           # A `nosemgrep` that is not `nosemgrep: <rule-id> -- <reason>` would silence a finding
-          # with no record of why: refuse it. The scan's own checkout dirs are not the caller's.
-          bad="$(git grep -nE 'nosemgrep' -- . ':!code-scan-src' ':!code-scan-rules' ':!*.md' \
+          # with no record of why: refuse it. Semgrep reads `nosem` as the same word, so it is
+          # refused too. The scan's own checkout dirs are not the caller's.
+          bad="$(git grep -niE '\bnosem(grep)?\b' -- . ':!code-scan-src' ':!code-scan-rules' ':!*.md' \
                  ':!.github/workflows/code-scan.yml' \
                  | grep -vE 'nosemgrep: [A-Za-z0-9_.-]+ -- .{10,}' || true)"
           if [ -n "$bad" ]; then
             echo "::error::a nosemgrep needs 'nosemgrep: <rule-id> -- <reason of 10+ characters>':"
             echo "$bad" | cut -d: -f1,2
+            exit 1
+          fi
+          # Semgrep would skip every path a caller's `.semgrepignore` names, without saying so.
+          if [ -n "$(git ls-files -- .semgrepignore '**/.semgrepignore')" ]; then
+            echo "::error::a .semgrepignore hides files from the scan: accept single findings instead"
             exit 1
           fi
       - name: Scan
@@ -102,10 +108,11 @@ jobs:
         run: |
           set -eu
           R=code-scan-rules
-          # Security rule sets only (Python, Dockerfiles, Actions, Compose): the full sets add
-          # style and correctness rules that are not a security gate and cost minutes on big repos.
+          # Security rule sets only (Python, JavaScript, TypeScript, Dockerfiles, Actions, Compose):
+          # the full sets add style and correctness rules that are not a security gate and cost minutes on big repos.
           cfg=()
-          for d in "$R"/python/*/security "$R"/dockerfile/security \
+          for d in "$R"/python/*/security "$R"/javascript/*/security "$R"/typescript/*/security \
+                   "$R"/dockerfile/security \
                    "$R"/yaml/github-actions/security "$R"/yaml/docker-compose/security; do
             [ -d "$d" ] && cfg+=(--config "$d")
           done
