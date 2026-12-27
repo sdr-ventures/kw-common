@@ -11,7 +11,20 @@ exactly the moment the release notes are read most widely.
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-27
+
 ### Added
+
+* **Every ntfy push says which check it is**: `notify()` takes `check=` (`"backup"`,
+  `"engine.kb"`) and adds the tag `check-<app>.<check>[.<object>]`. Without it the tag comes from
+  the title, or, on an OK, from the titles `clears=` names, so an app that changes nothing gets
+  one too. New: `check_tag()`, `CHECK_TAG_MAX`, `AlertSettings.check_app`,
+  `AlertConfig.ntfy_check_tags`. The title and level are unchanged.
+* **An ntfy address can carry a login and a fallback**: `AlertSettings.ntfy_token` and
+  `ntfy_fallback_url`, or `NTFY_TOKEN_<x>` / `NTFY_FALLBACK_<x>` in the shared file beside
+  `NTFY_URL_<x>`. The token goes to the first address only; the fallback is used only when the
+  first fails. Neither is logged or shown by `repr`. `alerting_env` also names the check tag's
+  app `<service>-<env>`.
 
 * **A reusable code scan, `.github/workflows/code-scan.yml`**: static analysis (Semgrep, security rule
   sets) and secret scanning (gitleaks), both on the runner with no vendor service. Tools, rules and

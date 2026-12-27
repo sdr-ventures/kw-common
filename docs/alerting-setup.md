@@ -64,14 +64,14 @@ and downloads the template beside it; neither runs anything it downloaded.
 
 ```powershell
 New-Item -ItemType Directory -Force -Path .\configs
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/sdr-ventures/kw-common/v1.19.0/alerting.env.template -OutFile .\configs\alerting.env
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/sdr-ventures/kw-common/v1.20.0/alerting.env.template -OutFile .\configs\alerting.env
 ```
 
 ### macOS and Linux
 
 ```sh
 mkdir -p ./configs
-curl -fLo ./configs/alerting.env https://raw.githubusercontent.com/sdr-ventures/kw-common/v1.19.0/alerting.env.template
+curl -fLo ./configs/alerting.env https://raw.githubusercontent.com/sdr-ventures/kw-common/v1.20.0/alerting.env.template
 ```
 
 `-f` makes `curl` fail on an HTTP error rather than writing the error page into your config file —
@@ -126,6 +126,11 @@ version:
   shared topic. A service may not be named `dev` or `prod` — that would derive a shared
   environment key — and `kw_common.alerting_env.ntfy_key("<service>")` returns the answer if you
   would rather not derive it by hand.
+* **a login and a fallback** — optional, per address: `NTFY_TOKEN_<x>` and `NTFY_FALLBACK_<x>`,
+  where `<x>` is the suffix of the `NTFY_URL_<x>` in use (`DEV`, `PROD` or the service's). The
+  token is sent as `Authorization: Bearer` to that address only, never to the fallback and never
+  across a redirect. The fallback is a second full topic URL, posted to only when the first one
+  fails; an alert whose first send was taken but not answered can then arrive twice.
 
 ## 5. Set the three variables
 

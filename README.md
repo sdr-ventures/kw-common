@@ -16,13 +16,13 @@ no port, no alignment audit, and no "which copy is the good one" question to ans
 Consumers install from git at an **exact tag** — never a branch:
 
 ```
-pip install git+https://github.com/sdr-ventures/kw-common@v1.19.0
+pip install git+https://github.com/sdr-ventures/kw-common@v1.20.0
 ```
 
 In a `requirements.in` / `requirements.txt`:
 
 ```
-kw-common @ git+https://github.com/sdr-ventures/kw-common@v1.19.0
+kw-common @ git+https://github.com/sdr-ventures/kw-common@v1.20.0
 ```
 
 ⛔ **Never pin a branch.** `@main` makes every rebuild of every consumer a silent, unreviewed
@@ -99,6 +99,30 @@ are all readable by anything on the path. A `http://` URL turns the channel off,
 For a self-hosted endpoint on a trusted network, `AlertSettings(allow_cleartext_ntfy=True)` is the
 supported way to accept that exposure deliberately. Userinfo (`https://user:pass@host/topic`) is
 refused outright — `urllib` cannot send it, and its failure printed the password.
+
+### Which check an alert is — the `check-` tag
+
+Every push carries the ntfy tag `check-<app>.<check>[.<object>]` (lower case, at most 80
+characters), so whatever reads the topic can tell that an OK closes a given alarm:
+
+```python
+from kw_common.alerting import ERROR, OK, notify
+
+detail = "no answer for 5 minutes"
+notify(ERROR, "my-service: database unreachable", detail, check="database")
+notify(OK, "my-service: database is back", detail, check="database")
+```
+
+Without `check=` the tag comes from the title, and an OK that passes `clears=` carries the tag of
+each title it clears. `<app>` is `AlertSettings.check_app` (the service name when empty;
+`alerting_env` sets `<service>-<env>`). A service that builds its own push uses `check_tag()` and
+puts the result in `AlertConfig.ntfy_check_tags`.
+
+### A login and a fallback address
+
+`AlertSettings(ntfy_token=..., ntfy_fallback_url=...)`: the token goes to `ntfy_url` only, as
+`Authorization: Bearer`; redirects are refused; and the fallback, which gets no login, is used
+only when the first address fails. Neither value is logged or shown by `repr`.
 
 ### Sending one email — `send_email`
 
