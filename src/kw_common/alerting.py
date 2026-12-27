@@ -202,6 +202,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import hashlib
 import http.client
 import json
 import logging
@@ -259,6 +260,9 @@ __all__ = [
     # The channel names `notify()` fans out to. The registry itself stays private: it holds the
     # send callables, and promising its shape would promise more than a name list needs.
     "channel_names",
+    # The ntfy tag that names a check, for a service that builds its own push.
+    "check_tag",
+    "CHECK_TAG_MAX",
     # The filesystem check the error log and the state file use, asked the way their writers
     # ask. The `_sink_problem` spelling is an alias.
     "sink_problem",
@@ -456,6 +460,13 @@ MAX_SMTP_PORT = 65535
 SMTP_TIMEOUT_S = 20
 NTFY_TIMEOUT_S = 15
 
+# A token goes into a header: printable ASCII with no space.
+_NTFY_TOKEN = re.compile(r"[\x21-\x7e]+")
+
+# The check tag (see `check_tag`).
+CHECK_TAG_MAX = 80
+_NOT_IN_A_TAG = re.compile(r"[^a-z0-9._-]+")
+
 # Anything that must never appear in a URL we are about to hand to http.client.
 _UNSAFE_IN_URL = re.compile(r"[\s\x00-\x1f\x7f]")
 
@@ -586,6 +597,16 @@ def _opted_into_cleartext(settings: object) -> bool:
         return False
 
 
+def _text_setting(settings: object, name: str) -> str:
+    """A string setting of a settings-shaped object, or `""`. Never raises: an object that predates
+    the field, or one whose property misbehaves, simply does not have it."""
+    try:
+        value = getattr(settings, name, "")
+    except Exception:  # noqa: BLE001 — an attribute access is the caller's code
+        return ""
+    return value if isinstance(value, str) else ""
+
+
 # --- keeping configured secrets out of the log ---------------------------------------------------
 _REDACTED = "<redacted>"
 
@@ -662,15 +683,17 @@ def _secret_values(cfg: AlertConfig) -> list[str]:
                 if "@" in address:
                     add(address)
 
-    url = cfg.ntfy_url
-    if isinstance(url, str) and url.strip():
+    add(cfg.ntfy_token)
+    for url in (cfg.ntfy_url, cfg.ntfy_fallback_url):
+        if not (isinstance(url, str) and url.strip()):
+            continue
         add(url)
         try:
             parts = urlsplit(url)
         except ValueError:
-            # Unparseable — the full-URL entry above still stands, and `ntfy_ready()` has already
-            # disabled this channel. Do not let a URL this module refused to use break redaction
-            # of the password, which is in the same set.
+            # Unparseable — the full-URL entry above still stands, and `ntfy_ready()` has
+            # already disabled this channel. Do not let a URL this module refused to use break
+            # redaction of the password, which is in the same set.
             parts = None
         if parts is not None:
             # `netloc.rpartition("@")` and not `parts.username`/`parts.password`: those decode
@@ -821,6 +844,18 @@ class AlertSettings:
     # traceback that formats the settings. `hash=False` keeps the settings hashable, as they were
     # before this field existed (a dict is not).
     config_values: Mapping[str, str] | None = field(default=None, repr=False, hash=False)
+    # Appended, and all three default to "" so they are inert for every existing caller.
+    #
+    # `ntfy_token`        an ntfy access token for `ntfy_url`, sent as `Authorization: Bearer`.
+    #                     Sent to that address only: never to the fallback, never across a redirect.
+    # `ntfy_fallback_url` a second full topic URL, posted to only when the first one fails. It
+    #                     gets no login.
+    # `check_app`         the app part of the check tag (see `check_tag`); `""` means `service`.
+    #
+    # `repr=False`: a token is a password and a topic URL is a write capability.
+    ntfy_token: str = field(default="", repr=False)
+    ntfy_fallback_url: str = field(default="", repr=False)
+    check_app: str = ""
 
     def __post_init__(self) -> None:
         # Raising here is deliberate and does NOT weaken the "notify() never raises" invariant:
@@ -905,6 +940,13 @@ class AlertSettings:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"AlertSettings.{name} must be a positive integer, got {value!r}")
+
+        # Types only. What is wrong with a VALUE is `ntfy_ready()`'s to say, so a bad one costs
+        # the channel and not the boot. The type is named, never the value.
+        for name in ("ntfy_token", "ntfy_fallback_url", "check_app"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"AlertSettings.{name} must be a string ('' for none), got "
+                                 f"{type(getattr(self, name)).__name__}")
 
         # A REAL bool, not a truthy value. This one field decides whether a topic capability is
         # allowed to cross the wire in the clear, and the way it gets set wrong is the same way
@@ -1241,6 +1283,12 @@ class AlertConfig:
     # Appended likewise. Carried here because the readiness checks and the send path log from a
     # CONFIG, which does not see the settings it was loaded from (consumer#51).
     logger_name: str = ""
+    # Appended likewise. See `AlertSettings` for both.
+    ntfy_token: str = field(default="", repr=False)
+    ntfy_fallback_url: str = field(default="", repr=False)
+    # The check tag or tags of ONE notification, comma-joined (see `check_tag`). `notify()` sets
+    # it; a service that builds its own push sets it here.
+    ntfy_check_tags: str = ""
 
     @property
     def _log(self) -> logging.Logger:
@@ -1273,7 +1321,9 @@ class AlertConfig:
         return (f"AlertConfig(ntfy_url={self.ntfy_url!r}, email={email!r}, "
                 f"config_file={self.config_file!r}, "
                 f"allow_cleartext_ntfy={self.allow_cleartext_ntfy!r}, "
-                f"logger_name={self.logger_name!r})")
+                f"logger_name={self.logger_name!r}"
+                f"{', ntfy_token=<set>' if self.ntfy_token else ''}"
+                f"{', ntfy_fallback_url=<set>' if self.ntfy_fallback_url else ''})")
 
     @classmethod
     def load(cls, settings: AlertSettings) -> AlertConfig:
@@ -1355,11 +1405,34 @@ class AlertConfig:
                    email=email,
                    config_file=path,
                    allow_cleartext_ntfy=_opted_into_cleartext(settings),
-                   logger_name=logger_name)
+                   logger_name=logger_name,
+                   ntfy_token=_text_setting(settings, "ntfy_token"),
+                   ntfy_fallback_url=_text_setting(settings, "ntfy_fallback_url"))
 
     # --- readiness (blank gating) ---------------------------------------------------------
     def ntfy_ready(self) -> bool:
-        """True only for a full topic URL this module is willing to send to.
+        """True when the push channel has an address it can send to: the first one, or the fallback.
+        Both are asked, so each one that is set and unusable is said."""
+        first = self._primary_ready()
+        second = self._address_ready(self.ntfy_fallback_url, "fallback ")
+        return first or second
+
+    def _primary_ready(self) -> bool:
+        """`ntfy_url` is usable, and so is the token that goes with it."""
+        if not self._address_ready(self.ntfy_url, ""):
+            return False
+        if self.ntfy_token and not _NTFY_TOKEN.fullmatch(self.ntfy_token):
+            # `http.client` quotes a header value it refuses, so it never gets one. The value is
+            # never named here either.
+            self._log.error("the ntfy access token has a space, a control character or a "
+                            "non-ASCII character — the ntfy address it belongs to is DISABLED "
+                            "until it is fixed")
+            return False
+        return True
+
+    def _address_ready(self, url: str, which: str) -> bool:
+        """True only for a full topic URL this module is willing to send to. `which` names the
+        address in the refusal (`""` or `"fallback "`).
 
         Five things are refused, each of them loudly and each leaving the boot warning to see the
         channel as unset rather than letting it fail per-alert forever:
@@ -1393,17 +1466,17 @@ class AlertConfig:
         problem and stops there.
         """
         lg = self._log
-        if not self.ntfy_url:
+        if not url:
             return False
-        if _UNSAFE_IN_URL.search(self.ntfy_url):
+        if _UNSAFE_IN_URL.search(url):
             # Whitespace or a control character survives urlsplit but makes http.client raise
             # `InvalidURL`, whose message quotes the path — which would print the topic, a
             # capability, into the log the rest of this module is careful to keep it out of.
-            lg.error("the ntfy URL contains whitespace or a control character — ntfy alerts "
-                     "are DISABLED until it is fixed")
+            lg.error("the ntfy %sURL contains whitespace or a control character — ntfy alerts "
+                     "are DISABLED until it is fixed", which)
             return False
         try:
-            parts = urlsplit(self.ntfy_url)
+            parts = urlsplit(url)
         except ValueError as exc:
             # urlsplit RAISES on some malformed values — an unclosed IPv6 bracket
             # (`https://[::1/t`) is the easy one to typo. A readiness check that throws is worse
@@ -1411,12 +1484,12 @@ class AlertConfig:
             # notification too, which is exactly what the fan-out exists to prevent.
             # The CLASS NAME only, deliberately: urlsplit's message quotes the offending host,
             # and the topic URL is a capability. Do not "improve" this by logging `exc`.
-            lg.error("the ntfy URL is not parseable (%s) — ntfy alerts are DISABLED "
-                     "until it is fixed", type(exc).__name__)
+            lg.error("the ntfy %sURL is not parseable (%s) — ntfy alerts are DISABLED "
+                     "until it is fixed", which, type(exc).__name__)
             return False
         if parts.scheme not in ("http", "https") or not parts.netloc:
-            lg.error("the ntfy URL must be the FULL topic URL (https://<host>/<topic>), "
-                           "not a bare topic — ntfy alerts are DISABLED until it is fixed")
+            lg.error("the ntfy %sURL must be the FULL topic URL (https://<host>/<topic>), "
+                     "not a bare topic — ntfy alerts are DISABLED until it is fixed", which)
             return False
         if not parts.path.isascii() or not parts.query.isascii():
             # ⭐ THE SMTP CREDENTIAL REFUSAL'S MISSING SIBLING. `http.client` encodes the request
@@ -1432,16 +1505,16 @@ class AlertConfig:
             # comment claimed `http.client` IDNA-encodes the host so a non-ASCII hostname works.
             # Measured: it does not, because `urllib` pre-adds the `Host` header and the IDNA
             # branch is skipped.)
-            lg.error("the ntfy URL's topic contains a non-ASCII character, which http.client "
+            lg.error("the ntfy %sURL's topic contains a non-ASCII character, which http.client "
                      "cannot put in a request line and whose failure would print it — ntfy "
-                     "alerts are DISABLED until it is fixed. Percent-encode the topic.")
+                     "alerts are DISABLED until it is fixed. Percent-encode the topic.", which)
             return False
         try:
             # THE SEND PATH'S OWN PARSE. See the docstring: `urlsplit` reads the raw netloc and
             # this reads the `unquote`d one, which is what `http.client` is handed.
             # Suppressed below because nothing is OPENED here: this constructs the request object
             # purely to read how its parser resolves the host, which is the whole point.
-            host = urllib.request.Request(self.ntfy_url).host or ""  # noqa: S310
+            host = urllib.request.Request(url).host or ""  # noqa: S310
         except Exception as exc:  # noqa: BLE001 — a readiness check must not raise; see below
             # Same reasoning as the `urlsplit` guard above, and the same discipline: the class
             # name only. `Request` raises `ValueError` for a URL it cannot type, and its message
@@ -1454,8 +1527,8 @@ class AlertConfig:
             # alerting path and a readiness check that throws takes the OTHER channel's
             # notification with it. It is the one refusal branch with no test, for want of an
             # input that reaches it.
-            lg.error("the ntfy URL could not be parsed the way the send path parses it (%s) — "
-                     "ntfy alerts are DISABLED until it is fixed", type(exc).__name__)
+            lg.error("the ntfy %sURL could not be parsed the way the send path parses it (%s) — "
+                     "ntfy alerts are DISABLED until it is fixed", which, type(exc).__name__)
             return False
         if _bracketed_host_misplaced(host):
             # ⭐ THE ONE SHAPE THE STDLIB REFUSES ONLY ON A PATCHED INTERPRETER (#8). A bracketed
@@ -1481,10 +1554,10 @@ class AlertConfig:
             # admitted here. Stated rather than closed: adding an address parser would be the
             # fourth hand-written host-shape predicate, which is the arms race #8 exists to avoid.
             # The shape, never the value.
-            lg.error("the ntfy URL's host is not a valid bracketed IPv6 literal (something "
+            lg.error("the ntfy %sURL's host is not a valid bracketed IPv6 literal (something "
                      "precedes the '[' or follows the ']' that is not a port) — ntfy alerts "
-                     "are DISABLED until it is fixed. If the URL carries userinfo, put the "
-                     "token in a header-bearing proxy, not in the URL.")
+                     "are DISABLED until it is fixed. If the URL carries userinfo, give the "
+                     "token as ntfy_token, not in the URL.", which)
             return False
         if "@" in host or _UNSAFE_IN_URL.search(host):
             # ⭐ USERINFO IS REFUSED, AND IT COSTS NOTHING TO REFUSE. `urllib` puts the whole
@@ -1499,10 +1572,10 @@ class AlertConfig:
             # carriage return and a space.
             #
             # The message names the SHAPE, never the value: this is a capability.
-            lg.error("the ntfy URL carries userinfo (user:password@host) or a character that "
+            lg.error("the ntfy %sURL carries userinfo (user:password@host) or a character that "
                      "cannot appear in a host, which urllib cannot send and whose failure would "
-                     "print it — ntfy alerts are DISABLED until it is fixed. Put an ntfy token "
-                     "in a header-bearing proxy, not in the URL.")
+                     "print it — ntfy alerts are DISABLED until it is fixed. Give an ntfy token "
+                     "as ntfy_token, not in the URL.", which)
             return False
         try:
             # ⭐⭐ THE SEND PATH'S OWN VALIDATOR, NOT A PREDICATE THAT IMITATES IT — and the
@@ -1548,10 +1621,10 @@ class AlertConfig:
         except Exception as exc:  # noqa: BLE001 — a readiness check must never raise
             # Class name only. `InvalidURL`'s message QUOTES the offending part of the host,
             # which is the credential this whole branch exists to keep out of the log.
-            lg.error("the ntfy URL's host is not one http.client can send to (%s) — ntfy alerts "
+            lg.error("the ntfy %sURL's host is not one http.client can send to (%s) — ntfy alerts "
                      "are DISABLED until it is fixed. Check for a stray ':' (a non-numeric port "
                      "is the usual cause) or a character outside latin-1.",
-                     type(exc).__name__)
+                     which, type(exc).__name__)
             return False
         if parts.scheme == "http" and not self.allow_cleartext_ntfy:
             # ⭐ A TOPIC URL IS A WRITE CAPABILITY, NOT AN ADDRESS. Anyone who observes it can
@@ -1563,11 +1636,11 @@ class AlertConfig:
             # self-hosted ntfy on a trusted network is a real deployment, and a library that
             # simply turns such a channel off leaves the operator with no path except a fork.
             # `AlertSettings(allow_cleartext_ntfy=True)` is that path.
-            lg.error("the ntfy URL is http:// — a topic URL is a write capability, and over "
+            lg.error("the ntfy %sURL is http:// — a topic URL is a write capability, and over "
                      "cleartext it and every alert Title are readable by anything on the path. "
                      "ntfy alerts are DISABLED. Use https://, or pass "
                      "AlertSettings(allow_cleartext_ntfy=True) to accept the exposure "
-                     "deliberately on a trusted network.")
+                     "deliberately on a trusted network.", which)
             return False
         return True
 
@@ -2000,6 +2073,28 @@ def _cap_bytes(text: str, max_bytes: int) -> str:
 
 
 def _post_ntfy(cfg: AlertConfig, spec: SeveritySpec, title: str, message: str) -> None:
+    """Publish to `cfg.ntfy_url` with its login; only if that fails, to the fallback with none."""
+    if not cfg.ntfy_fallback_url:
+        _publish_ntfy(cfg.ntfy_url, cfg.ntfy_token, cfg.ntfy_check_tags, spec, title, message)
+        return
+    lg = cfg._log
+    try:
+        if not cfg._primary_ready():  # an address that was not checked is never opened
+            raise ValueError("the ntfy address is not usable")
+        _publish_ntfy(cfg.ntfy_url, cfg.ntfy_token, cfg.ntfy_check_tags, spec, title, message)
+        return
+    except Exception as exc:
+        if not cfg._address_ready(cfg.ntfy_fallback_url, "fallback "):
+            raise
+        # A certificate that does not verify stays an ERROR even though the alert gets through.
+        lg.log(logging.ERROR if is_cert_failure(exc) else logging.WARNING,
+               "the ntfy address did not take the alert (%s: %s); using the fallback",
+               type(exc).__name__, _redact(_safe_text(exc), cfg))
+    _publish_ntfy(cfg.ntfy_fallback_url, "", cfg.ntfy_check_tags, spec, title, message)
+
+
+def _publish_ntfy(url: str, token: str, check_tags: str, spec: SeveritySpec, title: str,
+                  message: str) -> None:
     # ⭐ THE BODY IS THE MESSAGE, VERBATIM; THE TITLE IS AN RFC 2047 ENCODED-WORD HEADER.
     # `http.client` encodes header values latin-1, so a raw `Title` carrying an em-dash or an arrow
     # raised UnicodeEncodeError before anything was sent (kw-common#32). The encoded-word is pure
@@ -2013,12 +2108,16 @@ def _post_ntfy(cfg: AlertConfig, spec: SeveritySpec, title: str, message: str) -
     encoded_title = "=?UTF-8?B?" + base64.b64encode(
         _cap_bytes(f"{spec.prefix} {title}", _NTFY_MAX_TITLE_BYTES).encode()).decode("ascii") + "?="
     req = urllib.request.Request(  # noqa: S310 — scheme gated by ntfy_ready()
-        cfg.ntfy_url,
+        url,
         data=_cap_bytes(message, _NTFY_MAX_MESSAGE_BYTES).encode("utf-8"),
         headers={"Title": encoded_title,
                  "Priority": spec.ntfy_priority,
-                 "Tags": spec.ntfy_tags},
+                 "Tags": f"{spec.ntfy_tags},{check_tags}" if check_tags else spec.ntfy_tags},
     )
+    if token:
+        # `add_unredirected_header`: a second guard beside the opener that refuses redirects, so
+        # the login is never carried to the address a server points at.
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
     # The scheme is validated in `AlertConfig.ntfy_ready()`, which the dispatcher calls before it
     # ever reaches this function — an unvalidated URL here could be a `file://` read.
     #
@@ -2391,6 +2490,62 @@ def is_cert_failure(exc: BaseException) -> bool:
 
 
 _is_cert_failure = is_cert_failure   # the pre-export spelling (consumer#50); an alias
+
+
+# --- which check an alert is -------------------------------------------------------------------
+def _slug(text: str) -> str:
+    return _NOT_IN_A_TAG.sub("-", text.lower()).strip("._-")
+
+
+def check_tag(app: str, check: str) -> str:
+    """The ntfy tag that names one check: `check-<app>.<check>[.<object>]`.
+
+    Lower case, only `a-z 0-9 . _ -`, at most `CHECK_TAG_MAX` characters (a longer one is cut and
+    ends in a digest of the whole, so two long names stay apart). `""` when either part has
+    nothing usable. Dots separate the parts, so a dot in `app` becomes `-`.
+
+    `notify()` adds this itself. It is public for a service that builds its own push, which must
+    give an alarm and its OK the same tag.
+    """
+    if not isinstance(app, str) or not isinstance(check, str):
+        return ""
+    app, check = _slug(app).replace(".", "-"), _slug(check)
+    if not app or not check:
+        return ""
+    tag = f"check-{app}.{check}"
+    if len(tag) > CHECK_TAG_MAX:
+        digest = hashlib.sha256(tag.encode()).hexdigest()[:8]
+        tag = f"{tag[:CHECK_TAG_MAX - 9].rstrip('._-')}-{digest}"
+    return tag
+
+
+def _check_of_title(title: str) -> str:
+    """The check name of an alert whose caller named none: its title, which is already the
+    condition's identity here. A title with nothing usable in it gets a digest of itself."""
+    name = _slug(title.replace(".", "-"))
+    return name or "title-" + hashlib.sha256(title.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def _check_tags(settings: object, title: object, check: object, cleared: list[str]) -> str:
+    """The tag or tags for one notification, comma-joined; `""` when none can be made. Never raises:
+    a tag that cannot be made sends the alert without one, never not at all.
+
+    A named `check` wins. Without one an OK that `clears=` conditions carries the tag of each of
+    them, so it closes the alarms it resolves; anything else carries the tag of its own title.
+    """
+    try:
+        app = _text_setting(settings, "check_app") or _text_setting(settings, "service")
+        if check is not None and not isinstance(check, str):
+            log.error("alerting: check=%r is not a name, so the title names this check", check)
+        if isinstance(check, str) and check:
+            names = [check]
+        else:
+            titles: list[object] = [*cleared] if cleared else [title]
+            names = [_check_of_title(str(t)) for t in titles]
+        return ",".join(dict.fromkeys(tag for name in names if (tag := check_tag(app, name))))
+    except Exception:
+        log.warning("alerting: no check tag could be made for an alert", exc_info=True)
+        return ""
 
 
 # --- the alerter ------------------------------------------------------------------------------
@@ -3033,9 +3188,12 @@ class Alerter:
         return True
 
     # --- dispatch -------------------------------------------------------------------------
-    def _dispatch(self, spec: SeveritySpec, title: str, message: str) -> dict[str, str]:
+    def _dispatch(self, spec: SeveritySpec, title: str, message: str,
+                  check_tags: str = "") -> dict[str, str]:
         lg = self._log
         cfg = self.config()
+        if check_tags:
+            cfg = replace(cfg, ntfy_check_tags=check_tags)
         # ⭐ THE PREFIX IS APPLIED AT THE SEND BOUNDARY AND NOWHERE ELSE. Everything upstream (the
         # de-duplication key, the error record, the log line) has already used the raw title,
         # which is what keeps a condition's identity independent of the deployment it is running
@@ -3083,7 +3241,7 @@ class Alerter:
         return results
 
     def notify(self, severity: str, title: str, message: str, escalating: bool = False,
-               clears: object = None) -> dict[str, str]:
+               clears: object = None, check: str | None = None) -> dict[str, str]:
         """Dispatch one operator notification to every configured channel.
 
         `severity` is one of OK / WARN / ERROR and drives the log level, the ntfy priority + tag,
@@ -3097,6 +3255,11 @@ class Alerter:
         `clears` names the condition title(s) this notification resolves — a string or an iterable
         of strings. Honoured on `OK` only, where it re-arms exactly those conditions plus this
         notification's own title, and nothing else.
+
+        `check` names the check this is (`"backup"`, `"engine.kb"`: the check, then optionally the
+        object). It goes out as the ntfy tag `check-<app>.<check>` (see `check_tag`), and the alarm
+        and its OK must pass the same one. Without it the tag comes from the title, or, on an OK,
+        from the titles `clears` names.
 
         Returns {channel: "sent"|"failed"|"skipped"|"suppressed"} — the return exists for tests
         and for a caller that wants to log the outcome; ignoring it is the normal case.
@@ -3112,6 +3275,11 @@ class Alerter:
             # to get this wrong. A severity argument must never be able to take the caller down.
             spec = None
         recognised = spec is not None
+        # Read ONCE, because `clears` may be a generator and both the de-duplicator and the check
+        # tag need it.
+        cleared: list[str] = []
+        if severity == OK and clears is not None:
+            clears = cleared = _clears_list(clears, logger=lg)
         if spec is None:
             # Fail LOUD, not silent: an unrecognised severity is a bug, and the safe assumption is
             # that whatever the caller was reporting mattered.
@@ -3182,8 +3350,10 @@ class Alerter:
         if not send:
             return {name: "suppressed" for name, _ in _CHANNELS}
 
+        tags = _check_tags(self.settings, title, check, cleared)
+
         try:
-            results = self._dispatch(spec, title, message)
+            results = self._dispatch(spec, title, message, tags)
         except Exception as exc:  # noqa: BLE001 — "never raises" is structural, not a promise
             # Reading the config can fail in ways no individual channel is responsible for (an
             # unreadable mount, a file in the wrong encoding). Every one of those used to travel
@@ -3195,7 +3365,10 @@ class Alerter:
             # the ntfy URL is available (it is a plain setting) and the SMTP password is not (it
             # lives in the file that could not be read, so it is not in this message either).
             try:
-                partial = AlertConfig(ntfy_url=str(getattr(self.settings, "ntfy_url", "") or ""))
+                partial = AlertConfig(
+                    ntfy_url=_text_setting(self.settings, "ntfy_url"),
+                    ntfy_token=_text_setting(self.settings, "ntfy_token"),
+                    ntfy_fallback_url=_text_setting(self.settings, "ntfy_fallback_url"))
             except Exception:  # noqa: BLE001 — the settings object is why we are already here
                 partial = AlertConfig()
             lg.error("alerting failed before any channel could be tried: %s: %s",
@@ -3259,7 +3432,7 @@ def alerter_scope(alerter: Alerter | None) -> Iterator[Alerter | None]:
 
 
 def notify(severity: str, title: str, message: str, escalating: bool = False,
-           clears: object = None) -> dict[str, str]:
+           clears: object = None, check: str | None = None) -> dict[str, str]:
     """`Alerter.notify` on the process default installed by `configure()`.
 
     If nothing was configured this still cannot raise, and it still writes the log line — logging
@@ -3276,7 +3449,9 @@ def notify(severity: str, title: str, message: str, escalating: bool = False,
     if alerter is None:
         _unconfigured_notify(severity, title, message)
         return {name: "skipped" for name, _ in _CHANNELS}
-    return alerter.notify(severity, title, message, escalating=escalating, clears=clears)
+    # `check` only when given: a stand-in installed with `alerter_scope` may not take it.
+    named = {} if check is None else {"check": check}
+    return alerter.notify(severity, title, message, escalating=escalating, clears=clears, **named)
 
 
 def _unconfigured_notify(severity: object, title: object, message: object) -> None:

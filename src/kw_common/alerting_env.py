@@ -185,7 +185,12 @@ ENVIRONMENTS = ("dev", "prod")
 # being explicit costs nothing.
 EMAIL_REQUIRED_KEYS = ("EMAIL_TO", "EMAIL_FROM", "SMTP_HOST", "SMTP_PORT", "SMTP_PASSWORD")
 
-OPTIONAL_KEYS = ("SMTP_USER", "NTFY_URL_<SERVICE>")
+OPTIONAL_KEYS = ("SMTP_USER", "NTFY_URL_<SERVICE>", "NTFY_TOKEN_<SERVICE>",
+                 "NTFY_TOKEN_<ENV>", "NTFY_FALLBACK_<SERVICE>", "NTFY_FALLBACK_<ENV>")
+
+# The keys read by prefix. A token and a fallback belong to ONE address, so each takes the suffix
+# of the `NTFY_URL_` key it goes with.
+_NTFY_PREFIXES = ("NTFY_URL_", "NTFY_TOKEN_", "NTFY_FALLBACK_")
 
 
 def required_keys(deploy_env: str) -> tuple[str, ...]:
@@ -388,7 +393,8 @@ def _clean_config_values(config_values: Mapping[str, str] | None) -> dict[str, s
     cleaned = {k.strip(): v.strip() for k, v in config_values.items()}
     if "" in cleaned:
         raise _refuse("config_values has a blank key")
-    unknown = sorted(k for k in cleaned if k not in EMAIL_KEYS and not k.startswith("NTFY_URL_"))
+    unknown = sorted(k for k in cleaned
+                     if k not in EMAIL_KEYS and not k.startswith(_NTFY_PREFIXES))
     if unknown:
         log.warning("alerting: config_values has keys nothing reads, so they do nothing: %s",
                     ", ".join(unknown))
@@ -436,7 +442,10 @@ def load_alert_settings(config_path: str | os.PathLike[str] | None, deploy_env: 
     * the ntfy topic — the per-service override if the file carries one, else this environment's
       shared topic;
     * the title prefix — EMPTY when the override won, `[<env>][<service>] ` when it did not,
-      because the prefix belongs to the topic and not to the service.
+      because the prefix belongs to the topic and not to the service;
+    * the login and the fallback of that topic — `NTFY_TOKEN_<x>` and `NTFY_FALLBACK_<x>`, where
+      `<x>` is the suffix of the `NTFY_URL_<x>` that won, so a token never goes to another address;
+    * the app part of the check tag — `<service>-<env>` (see `alerting.check_tag`).
 
     What it deliberately does NOT decide: whether the file is COMPLETE. A missing key leaves the
     corresponding channel unconfigured, which `alerting.warn_if_unconfigured` reports and
@@ -518,6 +527,15 @@ def load_alert_settings(config_path: str | os.PathLike[str] | None, deploy_env: 
         # every unset optional Variable as an empty string, and an operator clearing a key means
         # "stop using my own topic", not "use no topic at all".
 
+    suffix = (key if override else shared_key).removeprefix("NTFY_URL_")
+    token = values.get(f"NTFY_TOKEN_{suffix}", "").strip()
+    fallback = values.get(f"NTFY_FALLBACK_{suffix}", "").strip()
+    if token or fallback:
+        # Which settings are there, never what they hold.
+        log.info("alerting: %s's ntfy topic has %s", service, " and ".join(
+            said for held, said in ((token, f"a login (NTFY_TOKEN_{suffix})"),
+                                    (fallback, f"a fallback (NTFY_FALLBACK_{suffix})")) if held))
+
     return AlertSettings(
         service=service,
         # The FILE, not its contents. `alerting` re-reads it on every delivered notification so that
@@ -526,6 +544,9 @@ def load_alert_settings(config_path: str | os.PathLike[str] | None, deploy_env: 
         config_file=None if config_path is None else str(Path(config_path)),
         ntfy_url=ntfy_url,
         title_prefix=title_prefix,
+        ntfy_token=token,
+        ntfy_fallback_url=fallback,
+        check_app=f"{service}-{env}",
         logger_name=logger_name,
         smtp_proxy=smtp_proxy,
         config_values=caller or None,
@@ -1159,10 +1180,14 @@ def _check_usable(settings: AlertSettings, config: Path | None) -> None:
     """
     cfg = AlertConfig.load(settings)
     dead = []
-    if settings.ntfy_url and not cfg.ntfy_ready():
+    if settings.ntfy_url and not cfg._primary_ready():
         dead.append(
             "the ntfy URL is set but unusable — it must be the FULL topic URL "
-            "(https://<host>/<topic>), not a bare topic, and it may not carry userinfo")
+            "(https://<host>/<topic>), not a bare topic, it may not carry userinfo, and its "
+            "token, if it has one, is printable ASCII with no space")
+    if cfg.ntfy_fallback_url and not cfg._address_ready(cfg.ntfy_fallback_url, "fallback "):
+        dead.append(
+            "the ntfy fallback URL is set but unusable — the process log line above says why")
     if not cfg.email_ready():
         dead.append(
             "the email settings are present but unusable — the process log line above names "
