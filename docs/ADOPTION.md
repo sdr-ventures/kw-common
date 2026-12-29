@@ -160,6 +160,59 @@ nothing is excused, which is the intended state. One exact literal per entry, ea
 `git add` it — the guard reads it from the index. The README's leak-guard section states exactly
 what an allowance can and cannot do.
 
+### Auto-run files
+
+From `v1.21.0` the guard also refuses files that run code by themselves. **What a consumer changes:
+move the pin to `v1.21.0` or later, in `uses:`, `version:` and the dependency line, then re-run
+`kw-leak-guard --install-hooks`.** Nothing else, unless the repository wants one of these files.
+
+| Refused | Where (any folder depth, any letter case) |
+|---|---|
+| the worm's loader | `.github/setup.js`, whatever it holds |
+| a start-up hook | `.claude/settings.json`, `.claude/settings.local.json` (`SessionStart`, `Setup`, `InstructionsLoaded`), `.gemini/settings.json` (`SessionStart`) |
+| a Cursor rule | every file under `.cursor/rules/`, and `.cursorrules` |
+| a task that runs on folder open | `runOn: folderOpen` in `.vscode/tasks.json` or a `*.code-workspace` |
+| a malicious pipeline step | a `uses:` of `deploy-pipeline-action`, any owner, in any YAML file |
+
+A symlink or submodule in place of one of these files or folders is refused too, as is a settings or
+tasks file that does not parse but names a start-up trigger. A settings file without a start-up hook, a task that runs only when
+asked, and a mention in prose pass.
+
+To keep such a file on purpose, add its exact content to `.leakguard.json`. The refusal prints the
+entry, with the SHA-256 of the committed bytes. A symlink or submodule refusal has no entry: it
+cannot be allowed.
+
+```json
+{
+  "allow_files": [
+    {"path": ".claude/settings.json", "sha256": "<64 hex>", "why": "installs the dev tools"}
+  ]
+}
+```
+
+* A changed file is refused again. A range scan judges every version each commit adds, so a pull
+  request that changes an allowed file twice needs an entry for each version. A tag scan of all
+  history needs one for each version ever committed.
+* Move every pin **before** adding `allow_files`: an older guard exits 2 on a key it does not know,
+  and so does anything else that reads the same file.
+* A range that added a refused file stays red after a later commit removes it: the file is still in
+  history.
+
+**What this check does not see.** It refuses these forms only, and it is not a malware scanner:
+
+* `AGENTS.md`, `CLAUDE.md`, `.mcp.json`, `package.json` scripts, `.devcontainer/`, git or package
+  manager hooks, and a script such as `.claude/setup.mjs` that nothing listed above points at.
+* Other settings that run a command (`statusLine`, `apiKeyHelper`), other hook events, plugin, skill
+  and agent files, and other editors and AI tools.
+* A pipeline step under any other name, or one spelled so only a YAML parser would read it (escapes
+  inside a quoted value).
+* Files inside a submodule, and Windows short (8.3) names.
+* A local action used by path (`uses: ./...`, with no `@ref`) is not matched.
+* This check reads what is staged or committed, so an unstaged edit is seen once it is added.
+* It runs only when CI or a hook runs. A commit marked to skip CI is judged by the next scan.
+* Whoever can push can also edit `.leakguard.json` or the workflow in the same push. Review and
+  branch protection are the control for that.
+
 ## By kind of repository
 
 ### Python service

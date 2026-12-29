@@ -176,9 +176,9 @@ def _leakguard_config_is_restored() -> object:
     the failure surfaces as an unreproducible verdict in a file that never mentions config at all.
     So this both restores the default AND says which test left it changed.
     """
-    before = leakguard.ALLOW_LITERALS
+    before = (leakguard.ALLOW_LITERALS, leakguard.ALLOW_FILES)
     yield
-    after = leakguard.ALLOW_LITERALS
+    after = (leakguard.ALLOW_LITERALS, leakguard.ALLOW_FILES)
     if after != before:
         leakguard.apply_config(leakguard.DEFAULT_CONFIG)
         pytest.fail(

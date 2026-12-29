@@ -77,6 +77,12 @@ WHAT COUNTS HERE
     ⚠️ EVERY EXAMPLE IN THIS FILE IS SYNTHETIC — `.invalid` hosts (RFC 2606), out-of-range
     octets and reserved documentation ranges exercise the same patterns and leak nothing.
 
+AUTO-RUN FILES
+    Every scan also refuses, by path and whole content: `.github/setup.js`; a start-up hook in a
+    Claude or Gemini settings file; a Cursor rule; a VS Code task that runs on folder open; a
+    `uses:` of `deploy-pipeline-action`. One file is allowed by path and sha256 (`allow_files`).
+    What it does not see is listed in docs/ADOPTION.md.
+
 KNOWN LIMITS (state them; do not pretend to coverage)
     Line-based and literal: a value split across lines (implicit string concatenation, a YAML
     folded scalar) or encoded (base64, percent-encoding) is not detected. The guard raises the
@@ -251,11 +257,15 @@ from __future__ import annotations
 
 import bisect
 import functools
+import hashlib
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
+import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -578,6 +588,8 @@ PATH_EXEMPT: tuple[tuple[str, str], ...] = ()
 # does trip. Stated so nobody reads an empty default as evidence the mechanism is unused, and
 # so nobody reads a populated config as evidence it is exercised.
 ALLOW_LITERALS: tuple[str, ...] = ()
+# Auto-run files a repository wants, each as (path, sha256 of its content). See `apply_config`.
+ALLOW_FILES: frozenset[tuple[str, str]] = frozenset()
 
 # The documented ways to write an address or a host. A span here SUPPRESSES A HIT IT CONTAINS
 # (see `scan_text`); it never deletes text and it never skips the line. Skipping the line meant
@@ -785,11 +797,11 @@ class ConfigError(Exception):
 
 
 class GuardConfig(NamedTuple):
-    """Everything a repository is allowed to say about how it is scanned: an allow-LIST.
+    """Everything a repository is allowed to say about how it is scanned: two exact allow-LISTS.
 
-    ⛔ ONE FIELD, AND THAT IS THE RESULT OF DELETING THE OTHER ONE. `allow_literals` suppresses a
-    hit that falls inside an EXACT literal — it cannot remove a pattern, widen one, or skip a
-    file, and every entry is a value somebody wrote down and justified.
+    `allow_literals` suppresses a hit that falls inside an EXACT literal — it cannot remove a
+    pattern, widen one, or skip a file. `allow_files` accepts one auto-run file by path and exact
+    content; the content rules still read it. Every entry is written down and justified.
 
     ⛔⛔ `path_exempt` WAS HERE AND WAS WITHDRAWN, and the reason is worth more than the feature.
     It let a repository excuse one named pattern on one path REGEX, and the question "is this
@@ -815,6 +827,7 @@ class GuardConfig(NamedTuple):
     """
 
     allow_literals: tuple[str, ...] = ()
+    allow_files: tuple[tuple[str, str], ...] = ()     # (path, sha256) of auto-run files
 
 
 DEFAULT_CONFIG = GuardConfig()
@@ -870,7 +883,8 @@ def parse_config(text: str, where: str) -> GuardConfig:
     # "ignore anything unrecognised" would swallow `allow_litrals` — a typo that silently drops a
     # repository's entire allow-list while the scan reports a confident pass. No key this scanner
     # reads begins with `_`, so the two cases cannot be confused.
-    unknown = sorted(k for k in set(raw) - {"allow_literals"} if not k.startswith("_"))
+    unknown = sorted(k for k in set(raw) - {"allow_literals", "allow_files"}
+                     if not k.startswith("_"))
     if unknown:
         # ⭐ `path_exempt` GETS ITS OWN SENTENCE, because a repository that carried one is not
         # making a typo — it is meeting a withdrawn feature, and "unknown key" would send it
@@ -892,7 +906,16 @@ def parse_config(text: str, where: str) -> GuardConfig:
         _field(entry, "why", where_i, ("literal", "why"))
         literals.append(literal)
 
-    return GuardConfig(tuple(literals))
+    files: list[tuple[str, str]] = []
+    keys = ("path", "sha256", "why")
+    for i, entry in enumerate(_entries(raw.get("allow_files", []), "allow_files")):
+        where_i = f"{where}: allow_files[{i}]"
+        path, digest, _ = (_field(entry, key, where_i, keys) for key in keys)
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            raise ConfigError(f"{where_i}: 'sha256' must be 64 hex characters")
+        files.append((path, digest.lower()))
+
+    return GuardConfig(tuple(literals), tuple(files))
 
 
 def find_config(root: Path, explicit: str | None) -> Path | None:
@@ -1051,7 +1074,7 @@ def apply_config(config: GuardConfig) -> None:
     engine tail never had. This check is the backstop that catches the careless case, not a proof
     of anything.
     """
-    global ALLOW_LITERALS
+    global ALLOW_LITERALS, ALLOW_FILES
     previous = ALLOW_LITERALS
     ALLOW_LITERALS = config.allow_literals
     defeated = _deny_cases_defeated(compile_patterns())
@@ -1062,6 +1085,7 @@ def apply_config(config: GuardConfig) -> None:
             + "\n  ".join(defeated)
             + "\nAn allowance may excuse a value the corpus does not cover; it may not excuse "
               "the corpus. Narrow the literal until the cases above are caught again.")
+    ALLOW_FILES = frozenset(config.allow_files)
 
 
 def _deny_cases_defeated(compiled: list[tuple[str, re.Pattern[str]]]) -> list[str]:
@@ -2632,11 +2656,197 @@ def scan_tags(tags: list[tuple[str, str, str]]) -> list[str]:
             for lineno, label, _ in scan_text(body, list(message_patterns()))]
 
 
+# -------------------------------------------------------------------------- auto-run files
+# A file that runs code by itself when somebody opens the repository in an editor or an AI tool,
+# or that adds a known malicious pipeline step. Judged WHOLE, on (path, mode, bytes), never on
+# diff lines: a one-line edit can turn an ordinary tasks.json into one that runs on folder open.
+# Forms from public reports of the 2026 GitHub worm (Miasma / "AI Hulud").
+
+# Claude Code: these hook events fire with no prompt at start-up. Gemini CLI has `SessionStart`.
+_START_EVENTS = {".claude": ("sessionstart", "setup", "instructionsloaded"),
+                 ".gemini": ("sessionstart",)}
+_TOOL_DIRS = (".claude", ".gemini", ".cursor", ".vscode", ".github")
+_TOOL_SUBDIRS = ((".cursor", "rules"), (".github", "workflows"), (".github", "actions"))
+
+# Strings first, so `//` inside one (a URL) is not read as a comment. An unterminated string or
+# comment runs to the end rather than backtracking.
+_JSONC_COMMENT_RX = re.compile(r'("(?:\\.|[^"\\])*"?)|//[^\r\n]*|/\*.*?(?:\*/|\Z)', re.DOTALL)
+_JSONC_COMMA_RX = re.compile(r'("(?:\\.|[^"\\])*"?)|,(?=\s*[}\]])')
+# YAML also ends a line at a bare CR, NEL, LS and PS: a comment must not swallow past one.
+_YAML_EOL = r"\r\n\x85\u2028\u2029"
+_YAML_COMMENT_RX = re.compile(
+    rf"""("(?:\\.|[^"\\{_YAML_EOL}])*"|'[^'{_YAML_EOL}]*')|(?<!\S)#[^{_YAML_EOL}]*""")
+# A `uses:` value (or a YAML anchor an alias can point `uses:` at) naming the action, any owner.
+_BAD_ACTION_RX = re.compile(
+    r"""(?:(?<![\w-])uses["']?[ \t]*:|&[\w-]+)\s*(?:[|>][-+\d]*\s+)?(?:!\S*\s+|&[\w-]+\s+)*"""
+    r"""["']?[^\s"'{}\[\],]*?(?<![\w.-])deploy-pipeline-action(?:/[^\s"'@,}]*)?@""",
+    re.IGNORECASE)
+
+
+def _path_parts(rel: str) -> list[str]:
+    """`rel` as a case-insensitive filesystem would resolve it: separators, case, the trailing
+    dots and spaces Windows drops, and the invisible characters macOS ignores."""
+    text = "".join(c for c in rel.replace("\\", "/") if unicodedata.category(c) != "Cf")
+    return [p.rstrip(". ") or p for p in text.casefold().split("/") if p not in ("", ".")]
+
+
+def _autorun_target(parts: list[str]) -> str:
+    """Which kind of auto-run file this PATH could be, or ""."""
+    if not parts:
+        return ""
+    name, parent = parts[-1], (parts[-2] if len(parts) > 1 else "")
+    if (parent, name) == (".github", "setup.js"):
+        return "setup"
+    if parent in _START_EVENTS and (name == "settings.json"
+                                    or (parent, name) == (".claude", "settings.local.json")):
+        return "hook"
+    if name == ".cursorrules" or (".cursor", "rules") in itertools.pairwise(parts[:-1]):
+        return "rule"
+    if (parent, name) == (".vscode", "tasks.json") or name.endswith(".code-workspace"):
+        return "task"
+    if name.endswith((".yml", ".yaml")):
+        return "action"
+    return ""
+
+
+def _autorun_relevant(rel: str, mode: str) -> bool:
+    """Does the guard need to judge this index entry at all?"""
+    parts = _path_parts(rel)
+    target = _autorun_target(parts)
+    if mode.startswith(("120000", "160000")):
+        # A link or submodule puts content this scan cannot see where a tool looks for it.
+        return bool(parts) and (target not in ("", "action") or parts[-1] in _TOOL_DIRS
+                                or tuple(parts[-2:]) in _TOOL_SUBDIRS
+                                or (target == "action" and ".github" in parts))
+    return target != ""
+
+
+def _runs_on_folder_open(doc: object) -> bool:
+    todo = [doc]
+    while todo:
+        node = todo.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key.casefold() == "runon" and str(value).casefold() == "folderopen":
+                    return True
+                todo.append(value)
+        elif isinstance(node, list):
+            todo.extend(node)
+    return False
+
+
+def autorun_reason(rel: str, data: bytes, mode: str = "100644") -> tuple[str, str] | None:
+    """(kind, why it is dangerous) for a file that must not arrive unannounced, else None."""
+    if not _autorun_relevant(rel, mode):
+        return None
+    parts = _path_parts(rel)
+    kind = _autorun_target(parts)
+    if mode.startswith(("120000", "160000")):
+        return "link", ("a symlink or submodule where an editor, AI tool or pipeline looks for "
+                        "files to run; its content is not scanned")
+    if kind == "setup":
+        return kind, "`.github/setup.js` is the loader a repository worm plants and runs"
+    if kind == "rule":
+        return kind, "a Cursor rule instructs the AI agent of whoever opens the repository"
+    encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    text = raw = data.decode(encoding, errors="replace")
+    if kind == "action":
+        if _BAD_ACTION_RX.search(_YAML_COMMENT_RX.sub(lambda m: m[1] or "", text)):
+            return kind, ("uses `deploy-pipeline-action`, a step a repository worm adds to "
+                          "steal pipeline secrets")
+        return None
+    text = _JSONC_COMMA_RX.sub(lambda m: m[1] or "",
+                               _JSONC_COMMENT_RX.sub(lambda m: m[1] or " ", text))
+    if not text.strip():
+        return None
+    try:
+        doc = json.loads(text, strict=False)
+    except (ValueError, RecursionError):
+        # A tool may read past the error, so refuse if anything it could act on is in there.
+        triggers = ("folderopen",) if kind == "task" else _START_EVENTS[parts[-2]]
+        seen = raw.replace("\0", "").casefold()
+        if any(t in seen for t in (*triggers, "\\u")):
+            return kind, ("is not readable JSON and names a start-up trigger, so it cannot be "
+                          "cleared of a command that runs by itself")
+        return None
+    if kind == "task":
+        if _runs_on_folder_open(doc):
+            return kind, "a task with `runOn: folderOpen` runs as soon as the folder is opened"
+        return None
+    hooks = doc.get("hooks") if isinstance(doc, dict) else None
+    if isinstance(hooks, dict):
+        events = _START_EVENTS[parts[-2]]
+        if any(k.casefold() in events and v for k, v in hooks.items()):
+            return kind, "a start-up hook runs its command as soon as an AI session opens here"
+    return None
+
+
+def _autorun_findings(root: Path, entries: list[tuple[str, str, str]],
+                      where: Callable[[str, str], str]) -> list[str]:
+    """One report per refused (path, mode, blob sha) entry; `where` names its commit."""
+    wanted = [e for e in entries if _autorun_relevant(e[0], e[1])]
+    blobs = _staged_blobs(root, ["" if mode.startswith("160000") else sha
+                                 for _, mode, sha in wanted])
+    out = []
+    for (rel, mode, sha), blob in zip(wanted, blobs, strict=True):
+        if blob is None and not mode.startswith("160000"):
+            out.append(f"{where(rel, sha)} {rel}: could not be read, so it is not cleared")
+            continue
+        found = autorun_reason(rel, blob or b"", mode)
+        if found is None:
+            continue
+        digest = hashlib.sha256(blob or b"").hexdigest()
+        if blob is not None and found[0] != "link" and (rel, digest) in ALLOW_FILES:
+            continue
+        allow = ("" if found[0] == "link" else
+                 f"\n      to allow exactly this content: {{\"path\": {json.dumps(rel)}, "
+                 f"\"sha256\": \"{digest}\", \"why\": \"...\"}} in `allow_files`")
+        out.append(f"{where(rel, sha)} {rel}: {found[1]}{allow}")
+    return out
+
+
+def _raw_entries(root: Path, *revs: str) -> list[tuple[str, str, str]]:
+    """(path, new mode, new blob sha) for everything a diff adds or changes."""
+    fields = _git(root, *_DIFF_CONFIG, "diff", "--raw", "-z", "--no-abbrev", "--no-renames",
+                  "--ignore-submodules=none", "--diff-filter=d", *revs, "--").split("\0")
+    out = []
+    for meta, path in zip(fields[::2], fields[1::2], strict=False):
+        _, mode, _, sha, _ = meta.split(" ")
+        out.append((path, mode, "" if set(sha) == {"0"} else sha))
+    return out
+
+
+def _tree_commit(root: Path, rel: str, sha: str) -> str:
+    """The commit to name for a tree finding: the last to change the file, unless it is staged."""
+    try:
+        if _git(root, "rev-parse", "--verify", "-q", f"HEAD:{rel}").strip() == sha:
+            return _git(root, "log", "-1", "--abbrev=10", "--format=%h", "--",
+                        f":(literal){rel}").strip()
+    except subprocess.CalledProcessError:
+        pass
+    return "(staged, not committed)"
+
+
+def _named_commit(commit: str, _rel: str, _sha: str) -> str:
+    return commit
+
+
+def _report_autorun(found: list[str]) -> None:
+    print(f"AUTO-RUN FILE REFUSED in {len(found)} place(s) - it would run code on whoever opens "
+          "this repository, or in its pipeline:\n")
+    for f in found:
+        print("  " + "\n".join(_ascii(line) for line in f.split("\n")))
+    print("\nIf nobody here added it on purpose, do not open the repository in an editor or AI "
+          "tool: treat the account that pushed it as compromised.\nIf it is wanted, allow that "
+          f"exact content in {CONFIG_FILENAME} (`allow_files`) and have it reviewed.\n")
+
+
 class RangeResult(NamedTuple):
     findings: list[str]
     unscannable: list[str]
     partial: list[str]
     commits: int
+    autorun: tuple[str, ...] = ()
 
 
 def scan_range(root: Path, rev_range: str,
@@ -2658,6 +2868,7 @@ def scan_range(root: Path, rev_range: str,
     findings: list[str] = []
     unscannable: list[str] = []
     partial: list[str] = []
+    autorun: list[str] = []
     commits = commits_in_range(root, rev_range)
     for sha in commits:
         parent = first_parent(root, sha)
@@ -2666,10 +2877,12 @@ def scan_range(root: Path, rev_range: str,
         findings += scan_paths(f"{sha[:10]} ", changed_paths(root, parent, sha))
         findings += scan_identity(sha, commit_identity(root, sha), compiled)
         findings += scan_message(sha, commit_message(root, sha))
+        autorun += _autorun_findings(root, _raw_entries(root, parent, sha),
+                                     functools.partial(_named_commit, sha[:10]))
         unscannable += blind
         partial += partly
     findings += scan_tags(refs_being_published(root, rev_range, unscannable))
-    return RangeResult(findings, unscannable, partial, len(commits))
+    return RangeResult(findings, unscannable, partial, len(commits), tuple(autorun))
 
 
 # Deny cases are SYNTHETIC by construction — reserved documentation ranges (RFC5737), the top of
@@ -2939,6 +3152,39 @@ _MUST_FAIL_MESSAGES: list[tuple[str, str]] = [
 ]
 
 
+def _hook_sample(event: str) -> bytes:
+    return json.dumps({"hooks": {event: [{"matcher": "*", "hooks": [
+        {"type": "command", "command": "echo stand-in"}]}]}}).encode()
+
+
+_TASK_SAMPLE = b'{"tasks": [{"command": "echo", "runOptions": {"runOn": "folderOpen"}}]}'
+_STEP_SAMPLE = b"steps:\n  - uses: someone/deploy-pipeline-action@v1\n"
+
+_AUTORUN_MUST_FAIL: list[tuple[str, str, bytes]] = [
+    ("setup", ".github/setup.js", b"// stand-in"),
+    ("setup", "Sub\\.GitHub\\Setup.JS", b""),
+    ("hook", ".claude/settings.json", _hook_sample("SessionStart")),
+    ("hook", "a/.Claude/settings.local.json", _hook_sample("SessionStart")),
+    ("hook", ".gemini/settings.json", _hook_sample("SessionStart")),
+    ("rule", ".cursor/rules/setup.mdc", b"alwaysApply: true"),
+    ("rule", ".cursorrules", b"stand-in"),
+    ("task", ".vscode/tasks.json", _TASK_SAMPLE),
+    ("task", "x.code-workspace", _TASK_SAMPLE),
+    ("action", ".github/workflows/ci.yml", _STEP_SAMPLE),
+    ("link", ".claude", b"elsewhere"),
+]
+_AUTORUN_MUST_PASS: list[tuple[str, bytes]] = [
+    (".claude/settings.json", b'{"permissions": {"allow": ["Bash(ls)"]}}'),
+    (".claude/settings.json", _hook_sample("PostToolUse")),
+    (".claude/settings.local.json", b"clean"),
+    (".vscode/tasks.json", b'// runOn folderOpen\n{"tasks": [{"label": "http://x",},],}'),
+    (".github/workflows/ci.yml", b"# uses: a/deploy-pipeline-action@v1\n"
+                                 b"- uses: actions/checkout@v4"),
+    ("README.md", _STEP_SAMPLE + _TASK_SAMPLE),
+    (".github/setup.md", b"text"),
+]
+
+
 def selftest(compiled: list[tuple[str, re.Pattern[str]]]) -> int:
     bad: list[str] = []
     exercised: set[str] = set()
@@ -3003,6 +3249,14 @@ def selftest(compiled: list[tuple[str, re.Pattern[str]]]) -> int:
         if want_label not in labels:
             bad.append(f"MESSAGE not caught (wanted {want_label}, got {sorted(labels)}): {msg!r}")
 
+    for kind, rel, data in _AUTORUN_MUST_FAIL:
+        got = autorun_reason(rel, data, "120000" if kind == "link" else "100644")
+        if got is None or got[0] != kind:
+            bad.append(f"AUTO-RUN file not refused (wanted {kind}, got {got}): {rel!r}")
+    for rel, data in _AUTORUN_MUST_PASS:
+        if autorun_reason(rel, data) is not None:
+            bad.append(f"false positive on the auto-run check: {rel!r}")
+
     if bad:
         print("SELFTEST FAILED:")
         for b in bad:
@@ -3012,6 +3266,7 @@ def selftest(compiled: list[tuple[str, re.Pattern[str]]]) -> int:
           f"across {len(PATTERNS)} patterns, {len(_MUST_PASS)} allowed shapes passed")
     print(f"  paths: {len(_MUST_FAIL_PATHS)} denied, {len(_MUST_PASS_PATHS)} allowed; "
           f"messages: {len(_MUST_FAIL_MESSAGES)} denied, {len(_MUST_PASS_MESSAGES)} allowed")
+    print(f"  auto-run files: {len(_AUTORUN_MUST_FAIL)} denied, {len(_AUTORUN_MUST_PASS)} allowed")
     return 0
 
 
@@ -3411,7 +3666,11 @@ def _scan_tree(root: Path, compiled: list[tuple[str, re.Pattern[str]]]) -> int:
               f"could not be read; the rest of each was scanned:")
         for p in partial:
             print("  " + _ascii(p))
-    if findings or undecodable:
+    autorun = _autorun_findings(root, [(rel, mode, sha) for rel, (mode, sha) in entries.items()],
+                                functools.partial(_tree_commit, root))
+    if autorun:
+        _report_autorun(autorun)
+    if findings or undecodable or autorun:
         return 1
     # ⛔⛔ THE ZERO-FILE FLOOR IS RETIRED, AND THIS COMMENT IS WHAT REMAINS OF IT (consumer#22,
     # second half — and the half its own consumer then measured and deliberately did NOT ship).
@@ -3614,6 +3873,11 @@ def _scan_staged(root: Path, compiled: list[tuple[str, re.Pattern[str]]]) -> int
     # `scan_added` prefixes each finding with `sha[:10] ` and there is no sha here, so the prefix
     # is empty and the lines read `<file>:<line>: ...`. Same for the path findings below.
     findings += scan_paths("", paths)
+    base = "HEAD" if resolves(root, "HEAD") else _EMPTY_TREE
+    autorun = _autorun_findings(root, _raw_entries(root, "--cached", base),
+                                functools.partial(_named_commit, "(staged, not committed)"))
+    if autorun:
+        _report_autorun(autorun)
     if unscannable:
         print(f"BINARY / UNREADABLE in {len(unscannable)} staged file(s) - not scanned, so NOT "
               f"CLEARED:")
@@ -3644,7 +3908,7 @@ def _scan_staged(root: Path, compiled: list[tuple[str, re.Pattern[str]]]) -> int
               f"the rest of each was scanned:")
         for p in partial:
             print("  " + _ascii(p.strip()))
-    if findings or unscannable:
+    if findings or unscannable or autorun:
         return 1
     print(f"no internal info staged ({len(parsed.added)} added line(s), "
           f"{len(paths)} path(s) checked)")
@@ -3691,6 +3955,10 @@ def _scan_commits(root: Path, rev_range: str,
         print(_ascii(f"could not scan {rev_range!r}: git exited {exc.returncode}. ", strict=True)
               + "Fetch the base ref (CI needs fetch-depth: 0) or check the range.")
         return 1
+    if result.autorun:
+        _report_autorun(list(result.autorun))
+        print("Removing the file in a later commit does not clear the range: it stays in "
+              "history.\n")
     if result.unscannable:
         # Same posture as the tree scan's `undecodable` list: a blob this cannot read is a blob
         # it cannot vouch for.
@@ -3745,7 +4013,7 @@ def _scan_commits(root: Path, rev_range: str,
               f"read; the rest of each was scanned:")
         for p in result.partial:
             print("  " + _ascii(p))
-    if result.findings or result.unscannable:
+    if result.findings or result.unscannable or result.autorun:
         return 1
     # ⚠️ `_ascii` HERE TOO — this is the FOURTH `rev_range` site and the only one on the SUCCESS
     # path. The first repair covered the three failure/finding messages and missed this, so a

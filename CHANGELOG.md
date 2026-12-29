@@ -11,6 +11,17 @@ exactly the moment the release notes are read most widely.
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-29
+
+### Added
+
+* **The leak guard refuses auto-run files**: the tree, staged and range scans now refuse
+  `.github/setup.js`, a start-up hook in a Claude or Gemini settings file, a Cursor rule, a VS Code
+  task that runs on folder open and a `deploy-pipeline-action` step. A repository that wants one
+  allows its exact content with `allow_files` in `.leakguard.json`. An older guard refuses that
+  new key, so move every pin before adding it. `GuardConfig` gains `allow_files` and `scan_range`'s
+  result gains `autorun`, both with defaults. (C_NO_AUTORUN_FILES_1)
+
 ## [1.20.0] - 2026-12-27
 
 ### Added
