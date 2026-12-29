@@ -2749,7 +2749,7 @@ def autorun_reason(rel: str, data: bytes, mode: str = "100644") -> tuple[str, st
     if kind == "rule":
         return kind, "a Cursor rule instructs the AI agent of whoever opens the repository"
     encoding = "utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-    text = data.decode(encoding, errors="replace")
+    text = raw = data.decode(encoding, errors="replace")
     if kind == "action":
         if _BAD_ACTION_RX.search(_YAML_COMMENT_RX.sub(lambda m: m[1] or "", text)):
             return kind, ("uses `deploy-pipeline-action`, a step a repository worm adds to "
@@ -2762,8 +2762,13 @@ def autorun_reason(rel: str, data: bytes, mode: str = "100644") -> tuple[str, st
     try:
         doc = json.loads(text, strict=False)
     except (ValueError, RecursionError):
-        return kind, ("is not readable JSON, so it cannot be cleared of a command that runs by "
-                      "itself")
+        # A tool may read past the error, so refuse if anything it could act on is in there.
+        triggers = ("folderopen",) if kind == "task" else _START_EVENTS[parts[-2]]
+        seen = raw.replace("\0", "").casefold()
+        if any(t in seen for t in (*triggers, "\\u")):
+            return kind, ("is not readable JSON and names a start-up trigger, so it cannot be "
+                          "cleared of a command that runs by itself")
+        return None
     if kind == "task":
         if _runs_on_folder_open(doc):
             return kind, "a task with `runOn: folderOpen` runs as soon as the folder is opened"
@@ -3171,6 +3176,7 @@ _AUTORUN_MUST_FAIL: list[tuple[str, str, bytes]] = [
 _AUTORUN_MUST_PASS: list[tuple[str, bytes]] = [
     (".claude/settings.json", b'{"permissions": {"allow": ["Bash(ls)"]}}'),
     (".claude/settings.json", _hook_sample("PostToolUse")),
+    (".claude/settings.local.json", b"clean"),
     (".vscode/tasks.json", b'// runOn folderOpen\n{"tasks": [{"label": "http://x",},],}'),
     (".github/workflows/ci.yml", b"# uses: a/deploy-pipeline-action@v1\n"
                                  b"- uses: actions/checkout@v4"),

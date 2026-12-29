@@ -175,7 +175,7 @@ move the pin to `v1.21.0` or later, in `uses:`, `version:` and the dependency li
 | a malicious pipeline step | a `uses:` of `deploy-pipeline-action`, any owner, in any YAML file |
 
 A symlink or submodule in place of one of these files or folders is refused too, as is a settings or
-tasks file that does not parse. A settings file without a start-up hook, a task that runs only when
+tasks file that does not parse but names a start-up trigger. A settings file without a start-up hook, a task that runs only when
 asked, and a mention in prose pass.
 
 To keep such a file on purpose, add its exact content to `.leakguard.json`. The refusal prints the

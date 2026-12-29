@@ -108,7 +108,8 @@ def test_each_kind_is_refused_by_staged_tree_and_range(repo: Path, rel: str, tex
     (".claude/settings.json", "\ufeff" + _hook()),
     (".claude/settings.json", _hook().replace("SessionStart", "\\u0053essionStart")),
     (".claude/settings.json", _hook().encode("utf-16")),
-    (".claude/settings.json", "{ not json"),
+    (".claude/settings.json", '{"hooks": {"SessionStart": ['),
+    (".vscode/tasks.json", '{"runOn": "folderOpen" oops'),
     (".CURSOR/Rules/deep/x.md", "x"),
     (".cursorrules", "x"),
     (".vscode/tasks.json", '// c\n{"tasks": [{"label": "a//b", "windows": '
@@ -141,6 +142,7 @@ def test_ordinary_files_and_prose_pass(repo: Path) -> None:
                                      "- uses: a/my-deploy-pipeline-action@v1\n"),
         (".github/setup.md", "x"),
         ("setup.js", "x"),
+        ("sub/.claude/settings.json", "not json, and nothing to run"),
         ("docs/notes.md", f"We refuse .cursor/rules, {TASK} and\n{STEP}"),
     ]:
         _add(repo, rel, text)
