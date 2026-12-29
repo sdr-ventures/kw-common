@@ -16,13 +16,13 @@ no port, no alignment audit, and no "which copy is the good one" question to ans
 Consumers install from git at an **exact tag** — never a branch:
 
 ```
-pip install git+https://github.com/sdr-ventures/kw-common@v1.20.0
+pip install git+https://github.com/sdr-ventures/kw-common@v1.21.0
 ```
 
 In a `requirements.in` / `requirements.txt`:
 
 ```
-kw-common @ git+https://github.com/sdr-ventures/kw-common@v1.20.0
+kw-common @ git+https://github.com/sdr-ventures/kw-common@v1.21.0
 ```
 
 ⛔ **Never pin a branch.** `@main` makes every rebuild of every consumer a silent, unreviewed
@@ -393,6 +393,11 @@ file and the line — **never the matched value**, which would otherwise be repu
 log. A path, revision range or directory printed alongside it has any shape in it redacted to
 `<its label>`.
 
+It also refuses **auto-run files** - files that run code when a repository is opened in an editor
+or AI tool, and one known malicious pipeline step. The list, the way to allow one exact file
+(`allow_files`) and what is not covered are in
+[docs/ADOPTION.md](docs/ADOPTION.md#auto-run-files).
+
 ### Configuring it — from YOUR repository, never by editing the install
 
 A repository declares its own allowances in **`.leakguard.json`** at its root (or a path given
@@ -408,7 +413,7 @@ revert your rules and your rules cannot hold back an upgrade.
 }
 ```
 
-* **`allow_literals`** is the whole surface. It suppresses a hit that falls *inside* an exact
+* **`allow_literals`** is the whole surface for the content rules. It suppresses a hit that falls *inside* an exact
   literal — it never deletes text, never skips a line, and cannot remove or widen a pattern, so a
   permitted token cannot grant amnesty to a real leak sharing the line with it.
 * **`why` is required on every entry.** "Keep each one justified" is enforced rather than
